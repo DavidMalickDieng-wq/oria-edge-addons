@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.10")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.11")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -559,9 +559,22 @@ def execute_command(cmd: dict) -> None:
             url = str(payload.get("url", ""))
             if not url:
                 raise RuntimeError("url manquant")
-            tv_adb(f'am start -a android.intent.action.VIEW -d "{url}"')
+            # the Canal+ live channels: the explicit component skips the app
+            # chooser (two handlers register tvchannels:// on the Fire TV)
+            if url.startswith("tvchannels://"):
+                tv_adb(f'am start -n com.canal.android.canal/com.canal.ui.tv.TvMainActivity -a android.intent.action.VIEW -d "{url}"')
+            else:
+                tv_adb(f'am start -a android.intent.action.VIEW -d "{url}"')
             log(f"tv deep link: {url[:80]}")
             post_command_result(cid, "done", "deep link sent")
+        elif ctype == "tv_channel_up":
+            tv_adb("input keyevent 166")  # KEYCODE_CHANNEL_UP
+            log("tv channel up")
+            post_command_result(cid, "done", "chaîne suivante")
+        elif ctype == "tv_channel_down":
+            tv_adb("input keyevent 167")  # KEYCODE_CHANNEL_DOWN
+            log("tv channel down")
+            post_command_result(cid, "done", "chaîne précédente")
         elif ctype == "tv_adb_input":
             text = str(payload.get("text", "")).replace(" ", "%s")
             if not text:
@@ -724,8 +737,12 @@ def _sync_mapped_states() -> None:
             entry = next((e for e in mapping if e.get("entity_id") == eid), None)
             if entry:
                 ev = entity_event(entry, val)
+                if entry.get("type") == "plug" and entry.get("powers") and val == "off" and known.get(eid) != "off":
+                    queue.enqueue(entry.get("device_id") or state["device_id"], "powered_off",
+                                  {"entity_id": eid, "powers": entry.get("powers")})
                 if ev:
                     etype, payload = ev
+                    payload["entity_id"] = eid
                     queue.enqueue(entry.get("device_id") or state["device_id"], etype, payload)
                     log(f"state re-sync emitted: {eid} {etype}")
     G["known_states"] = fresh
@@ -814,9 +831,16 @@ def ha_ws_loop() -> None:
                     # re-sync only emits the REAL changes
                     G.setdefault("known_states", {})[entity_id] = raw_val
                     ev = entity_event(entry, raw_val)
+                    # the plug-off correlation: a mapped plug with `powers`
+                    # (fridge probe etc.) just went off -> the family alert
+                    if (entry.get("type") == "plug" and entry.get("powers") and raw_val == "off"
+                            and G.setdefault("known_states", {}).get(entity_id) != "off"):
+                        queue.enqueue(entry.get("device_id") or state["device_id"], "powered_off",
+                                      {"entity_id": entity_id, "powers": entry.get("powers")})
                     if not ev:
                         continue
                     etype, payload = ev
+                    payload["entity_id"] = entity_id
                     queue.enqueue(entry.get("device_id") or state["device_id"], etype, payload)
                     if G["mqtt_connected"]:
                         client_global = G.get("client")
