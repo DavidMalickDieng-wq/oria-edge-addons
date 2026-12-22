@@ -1,0 +1,26 @@
+name: Oria Edge
+version: 0.1.10
+slug: oria_edge
+description: >-
+  Connecteur Oria — remonte les capteurs de la maison (porte, présence, prise,
+  température) vers la plateforme Oria et exécute les commandes (annonce,
+  lampe, test). La box ne fait que des connexions SORTANTES (MQTT TLS 8883) ;
+  aucune donnée Home Assistant n'est envoyée au cloud.
+arch:
+  - aarch64
+  - amd64
+homeassistant_api: true
+# init MUST stay false: the HA base image ships s6-overlay v3 and with
+# init: true the supervisor adds docker --init/tini -> s6 is NOT pid 1 ->
+# "s6-overlay-suexec: fatal: can only run as pid 1". init: false runs the
+# CMD (/run.sh) directly as pid 1; the with-contenv shebang + the
+# /run/s6/container_environment fallback still load SUPERVISOR_TOKEN.
+init: false
+options:
+  backend_url: https://safety-durable-oria-dev.azurewebsites.net
+  enrollment_code: ""
+  label: ""
+schema:
+  backend_url: url
+  enrollment_code: str
+  label: str
