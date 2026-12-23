@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.11")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.14")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -100,7 +100,8 @@ def enroll(code: str, label: str) -> dict:
     log("enrolling (code set) ...")
     res = requests.post(
         f"{BACKEND}/edge/enrollments/complete",
-        json={"code": code, "csr": csr_pem, "label": label or None},
+        # "" (never None): the backend zod rejects null for an empty label
+        json={"code": code, "csr": csr_pem, "label": label or ""},
         timeout=60,
     )
     if res.status_code != 200:
