@@ -2,7 +2,7 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base:3.19@sha256:064e13687f5d2b839c2f7304ae57c71fed4d60f5311e8c8b11ae75fa32c11c6f
 FROM ${BUILD_FROM}
 
-RUN apk add --no-cache python3 py3-pip && \
+RUN apk add --no-cache python3 py3-pip ca-certificates && \
     pip3 install --no-cache-dir --break-system-packages \
         paho-mqtt cryptography requests websocket-client
 
