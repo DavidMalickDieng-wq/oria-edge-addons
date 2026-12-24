@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.17")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.18")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -550,6 +550,41 @@ def execute_command(cmd: dict) -> None:
             tv_media_player("turn_off", {})
             log("tv power off")
             post_command_result(cid, "done", "tv off")
+        elif ctype == "tv_youtube_play":
+            # DJ MODE (2026-12-24): play a video in the OFFICIAL YouTube app on
+            # the Fire TV via the ADB deep link (no downloads, no extraction).
+            vid = str(payload.get("video_id", "")).strip()
+            if not vid:
+                raise RuntimeError("video_id manquant")
+            try:
+                st = requests.get(f"{HA_REST}/states/{tv_entity()}", headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=10)
+                state = st.json().get("state", "")
+            except Exception:
+                state = ""
+            if state == "off":
+                tv_adb("input keyevent 26")  # KEYCODE_POWER to wake the stick/TV
+                time.sleep(2)
+            cap = float(payload.get("max_volume", 50)) / 100.0
+            tv_adb(f'am start -a android.intent.action.VIEW -d "https://www.youtube.com/watch?v={vid}" -n com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity')
+            time.sleep(3)
+            now = tv_adb("dumpsys activity activities | grep -i youtube") or ""
+            if "youtube" not in now.lower():
+                log(f"tv youtube not installed/failed: {now[:120]}")
+                post_command_result(cid, "failed", "app_not_installed")
+                return
+            # cap the volume so the TV never blasts
+            ha_service("media_player", "volume_set", {"entity_id": tv_entity(), "volume_level": min(cap, 0.6)})
+            log(f"tv youtube play: {vid} (cap {cap*100}%)")
+            post_command_result(cid, "done", vid)
+        elif ctype == "tv_youtube_next":
+            tv_adb("input keyevent 87")  # KEYCODE_MEDIA_NEXT
+            post_command_result(cid, "done", "next")
+        elif ctype == "tv_youtube_previous":
+            tv_adb("input keyevent 88")  # KEYCODE_MEDIA_PREVIOUS
+            post_command_result(cid, "done", "previous")
+        elif ctype == "tv_youtube_pause":
+            tv_adb("input keyevent 85")  # KEYCODE_MEDIA_PLAY_PAUSE
+            post_command_result(cid, "done", "pause/resume")
         elif ctype == "tv_volume":
             level = float(payload.get("level", 0.5))
             level = max(0.0, min(1.0, level))
