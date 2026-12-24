@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.16")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.17")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -574,30 +574,33 @@ def execute_command(cmd: dict) -> None:
             tv_adb("HOME")
             post_command_result(cid, "done", "home")
         elif ctype == "tv_launch_app":
-            pkg = str(payload.get("app", ""))
-            if not pkg:
+            app = str(payload.get("app", ""))
+            if not app:
                 raise RuntimeError("app manquant")
-            # the name -> package map for the family allowlist; the payload may
-            # still carry a raw package (the console channel)
-            TV_APPS = {
-                "Netflix": "com.netflix.ninja",
-                "YouTube": "com.google.android.youtube.tv",
-                "Prime Video": "com.amazon.avod.thirdpartyclient",
-                "Canal+": "com.canal.android.canal",
-                "Canal": "com.canal.android.canal",
-                "Molotov": "tv.molotov.app",
-            }
-            pkg = TV_APPS.get(pkg, pkg)
-            # the honest not-installed check (the Fire TV has no official
-            # YouTube app: pm reports it, Oria says so instead of pretending)
-            installed = tv_adb(f"pm list packages {pkg}") or ""
-            if f"package:{pkg}" not in installed:
-                log(f"tv app not installed: {pkg}")
+            # launch via HA select_source (the Fire TV integration knows the
+            # installed apps by their friendly names); the ADB monkey/pm path
+            # proved unreliable (the empty pm output on a sleeping TV).
+            mp = str(mapping_target("media_player_entity"))
+            if not mp:
+                post_command_result(cid, "failed", "no_tv")
+                return
+            try:
+                st = requests.get(f"{HA_REST}/states/{mp}", headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=10)
+                sources = st.json().get("attributes", {}).get("source_list", [])
+            except Exception:
+                sources = []
+            if not sources:
+                log("tv source_list unavailable (tv off?)")
+                post_command_result(cid, "failed", "tv_off")
+                return
+            hit = next((s for s in sources if s.lower() == app.lower() or app.lower() in s.lower()), None)
+            if not hit:
+                log(f"tv app not installed: {app} (sources={sources})")
                 post_command_result(cid, "failed", "app_not_installed")
                 return
-            tv_adb(f"monkey -p {pkg} 1")
-            log(f"tv launch: {pkg}")
-            post_command_result(cid, "done", pkg)
+            ha_service("media_player", "select_source", {"entity_id": mp, "source": hit})
+            log(f"tv launch: {hit}")
+            post_command_result(cid, "done", hit)
         elif ctype == "tv_deep_link":
             url = str(payload.get("url", ""))
             if not url:
