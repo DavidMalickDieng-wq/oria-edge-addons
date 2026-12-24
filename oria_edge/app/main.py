@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.14")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.15")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -491,6 +491,30 @@ def execute_command(cmd: dict) -> None:
             ha_service("light", "turn_on" if ctype == "lamp_on" else "turn_off", {"entity_id": light})
             log(f"lamp {'on' if ctype == 'lamp_on' else 'off'}: {light}")
             post_command_result(cid, "done", light)
+        elif ctype == "lamp_brightness":
+            light = str(payload.get("light_entity") or mapping_target("light_entity"))
+            if not light:
+                raise RuntimeError("aucune lampe mappée")
+            if ha_state(light) == "unavailable":
+                log(f"lamp skipped (unavailable): {light}")
+                post_command_result(cid, "failed", "unavailable")
+                return
+            # the honest no-dimming refusal: a light without a brightness
+            # attribute cannot be dimmed (the capability is read from HA)
+            try:
+                st = requests.get(f"{HA_REST}/states/{light}", headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=10)
+                attrs = st.json().get("attributes", {})
+            except Exception:
+                attrs = {}
+            if "brightness" not in attrs and "supported_color_modes" not in attrs:
+                log(f"lamp has no dimming: {light}")
+                post_command_result(cid, "failed", "no_dimming")
+                return
+            pct = float(payload.get("brightness_pct", 50))
+            b = round(255 * max(0.0, min(100.0, pct)) / 100)
+            ha_service("light", "turn_on", {"entity_id": light, "brightness": b})
+            log(f"lamp brightness: {light} -> {pct}%")
+            post_command_result(cid, "done", str(int(pct)))
         elif ctype == "test_event":
             st = load_state()
             queue.enqueue(st["device_id"], "test", {})
