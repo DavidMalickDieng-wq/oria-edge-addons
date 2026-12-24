@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.20")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.21")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -572,8 +572,13 @@ def execute_command(cmd: dict) -> None:
                 time.sleep(1.5)
             cap = float(payload.get("max_volume", 50)) / 100.0
             tv_adb(f'am start -a android.intent.action.VIEW -d "https://www.youtube.com/watch?v={vid}"')
-            # cap the volume so the TV never blasts
-            ha_service("media_player", "volume_set", {"entity_id": tv_entity(), "volume_level": min(cap, 0.6)})
+            # cap the volume so the TV never blasts (the best-effort - the
+            # volume_set can 400 on some androidtv firmwares; the music must
+            # never fail because the cap did)
+            try:
+                ha_service("media_player", "volume_set", {"entity_id": tv_entity(), "volume_level": min(cap, 0.6)})
+            except Exception as ve:
+                log(f"tv volume cap skipped: {ve}")
             log(f"tv youtube play: {vid} (cap {cap*100}%)")
             post_command_result(cid, "done", vid)
             # the best-effort verify (after the ack): the playing state
