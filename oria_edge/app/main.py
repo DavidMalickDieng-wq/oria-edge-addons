@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.18")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.19")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -553,6 +553,9 @@ def execute_command(cmd: dict) -> None:
         elif ctype == "tv_youtube_play":
             # DJ MODE (2026-12-24): play a video in the OFFICIAL YouTube app on
             # the Fire TV via the ADB deep link (no downloads, no extraction).
+            # The Fire TV carries the AMAZON-curated package
+            # com.amazon.firetv.youtube - so the deep link resolves the handler
+            # (no explicit package), and the verify only checks the activity.
             vid = str(payload.get("video_id", "")).strip()
             if not vid:
                 raise RuntimeError("video_id manquant")
@@ -565,11 +568,11 @@ def execute_command(cmd: dict) -> None:
                 tv_adb("input keyevent 26")  # KEYCODE_POWER to wake the stick/TV
                 time.sleep(2)
             cap = float(payload.get("max_volume", 50)) / 100.0
-            tv_adb(f'am start -a android.intent.action.VIEW -d "https://www.youtube.com/watch?v={vid}" -n com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity')
-            time.sleep(3)
+            tv_adb(f'am start -a android.intent.action.VIEW -d "https://www.youtube.com/watch?v={vid}"')
+            time.sleep(4)
             now = tv_adb("dumpsys activity activities | grep -i youtube") or ""
             if "youtube" not in now.lower():
-                log(f"tv youtube not installed/failed: {now[:120]}")
+                log(f"tv youtube failed to open: {now[:120]}")
                 post_command_result(cid, "failed", "app_not_installed")
                 return
             # cap the volume so the TV never blasts
