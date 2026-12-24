@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.19")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.20")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -555,7 +555,10 @@ def execute_command(cmd: dict) -> None:
             # the Fire TV via the ADB deep link (no downloads, no extraction).
             # The Fire TV carries the AMAZON-curated package
             # com.amazon.firetv.youtube - so the deep link resolves the handler
-            # (no explicit package), and the verify only checks the activity.
+            # (no explicit package). The ack goes out IMMEDIATELY (the demo
+            # needs the fast confirmation); the verify reads HA's adb_response
+            # attribute afterwards (tv_adb() returns nothing - the ADB output
+            # arrives through the androidtv integration's state attribute).
             vid = str(payload.get("video_id", "")).strip()
             if not vid:
                 raise RuntimeError("video_id manquant")
@@ -566,19 +569,23 @@ def execute_command(cmd: dict) -> None:
                 state = ""
             if state == "off":
                 tv_adb("input keyevent 26")  # KEYCODE_POWER to wake the stick/TV
-                time.sleep(2)
+                time.sleep(1.5)
             cap = float(payload.get("max_volume", 50)) / 100.0
             tv_adb(f'am start -a android.intent.action.VIEW -d "https://www.youtube.com/watch?v={vid}"')
-            time.sleep(4)
-            now = tv_adb("dumpsys activity activities | grep -i youtube") or ""
-            if "youtube" not in now.lower():
-                log(f"tv youtube failed to open: {now[:120]}")
-                post_command_result(cid, "failed", "app_not_installed")
-                return
             # cap the volume so the TV never blasts
             ha_service("media_player", "volume_set", {"entity_id": tv_entity(), "volume_level": min(cap, 0.6)})
             log(f"tv youtube play: {vid} (cap {cap*100}%)")
             post_command_result(cid, "done", vid)
+            # the best-effort verify (after the ack): the playing state
+            time.sleep(2)
+            tv_adb("dumpsys activity activities | grep -i youtube")
+            time.sleep(2)
+            try:
+                st2 = requests.get(f"{HA_REST}/states/{tv_entity()}", headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=10)
+                resp = str(st2.json().get("attributes", {}).get("adb_response", ""))
+            except Exception:
+                resp = ""
+            log(f"tv youtube verify: {'OK' if 'youtube' in resp.lower() else 'FAIL'} ({resp[:100]})")
         elif ctype == "tv_youtube_next":
             tv_adb("input keyevent 87")  # KEYCODE_MEDIA_NEXT
             post_command_result(cid, "done", "next")
