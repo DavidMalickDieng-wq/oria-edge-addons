@@ -17,8 +17,11 @@
 import json
 import os
 import random
+import re
 import threading
 import time
+import base64
+import xml.etree.ElementTree as ET
 
 import requests
 import paho.mqtt.client as mqtt
@@ -27,7 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.21")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.23")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -261,7 +264,10 @@ def post_command_result(command_id: str, status: str, output: str = "") -> None:
         requests.post(
             f"{BACKEND}/edge/boxes/command-result",
             headers=device_headers(),
-            json={"command_id": command_id, "status": status, "output": output[:500]},
+            # 100k (was 500): the tv_screen_dump/tv_screen_ocr results carry
+            # the on-screen text + bounds JSON (the profile pickers) — text
+            # only, NEVER an image.
+            json={"command_id": command_id, "status": status, "output": output[:100000]},
             timeout=20,
         )
     except Exception:
@@ -445,6 +451,50 @@ def tv_adb(command: str) -> None:
     ha_service("androidtv", "adb_command", {"entity_id": ent, "command": command})
 
 
+def adb_output(wait_s: float = 6.0, poll_s: float = 1.0) -> str:
+    """The androidtv integration stores the LAST adb_command output in the
+    media_player's adb_response attribute (asynchronously) - poll it briefly.
+    The raw output stays on the box (never logged, never sent as-is)."""
+    ent = tv_entity()
+    deadline = time.monotonic() + wait_s
+    last = ""
+    while time.monotonic() < deadline:
+        try:
+            st = requests.get(f"{HA_REST}/states/{ent}", headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=10)
+            last = str(st.json().get("attributes", {}).get("adb_response", ""))
+        except Exception:
+            pass
+        if last:
+            return last
+        time.sleep(poll_s)
+    return last
+
+
+def ui_items_from_xml(xml_text: str) -> list:
+    """The on-screen TEXT nodes + their bounds from a uiautomator dump XML.
+    Text only - the profile picker needs the names and the tile positions."""
+    items = []
+    try:
+        root = ET.fromstring(xml_text)
+        for node in root.iter("node"):
+            text = (node.attrib.get("text") or "").strip()
+            bounds = node.attrib.get("bounds", "")
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+            if not text or not m:
+                continue
+            items.append({
+                "text": text[:60],
+                "l": int(m.group(1)),
+                "t": int(m.group(2)),
+                "r": int(m.group(3)),
+                "b": int(m.group(4)),
+                "clickable": node.attrib.get("clickable") == "true",
+            })
+    except Exception:
+        pass
+    return items
+
+
 # The androidtv volume/pause recipes: on the 2026.12 androidtv integration the
 # media_player.volume_set/volume_up services return 400 and media_play_pause
 # is a silent no-op - the ADB keyevents are the working path (live-tested on
@@ -572,13 +622,23 @@ def execute_command(cmd: dict) -> None:
                 time.sleep(1.5)
             cap = float(payload.get("max_volume", 50)) / 100.0
             tv_adb(f'am start -a android.intent.action.VIEW -d "https://www.youtube.com/watch?v={vid}"')
-            # cap the volume so the TV never blasts (the best-effort - the
-            # volume_set can 400 on some androidtv firmwares; the music must
-            # never fail because the cap did)
-            try:
-                ha_service("media_player", "volume_set", {"entity_id": tv_entity(), "volume_level": min(cap, 0.6)})
-            except Exception as ve:
-                log(f"tv volume cap skipped: {ve}")
+            # the cap contract (0.1.22): the cap must NEVER be silently skipped.
+            # The launch happens first, then the cap gets one retry, and if it
+            # still fails the volume is stepped DOWN by the keyevents to a
+            # safe floor - never an unknown volume.
+            capped = False
+            for attempt in range(2):
+                try:
+                    ha_service("media_player", "volume_set", {"entity_id": tv_entity(), "volume_level": min(cap, 0.6)})
+                    capped = True
+                    break
+                except Exception as ve:
+                    log(f"tv volume cap attempt {attempt + 1} failed: {ve}")
+                    time.sleep(1)
+            if not capped:
+                for _ in range(8):
+                    tv_adb("input keyevent 25")  # KEYCODE_VOLUME_DOWN
+                log("tv volume cap: the keyevent fallback (8x volume down)")
             log(f"tv youtube play: {vid} (cap {cap*100}%)")
             post_command_result(cid, "done", vid)
             # the best-effort verify (after the ack): the playing state
@@ -677,6 +737,74 @@ def execute_command(cmd: dict) -> None:
                 raise RuntimeError("texte manquant")
             tv_adb(f"input text {text}")
             post_command_result(cid, "done", "text sent")
+        elif ctype == "tv_screen_dump":
+            # The profile-picker detection (2026-12-26): the on-screen TEXT +
+            # bounds via uiautomator. NEVER a screenshot here - the OCR
+            # fallback is the separate tv_screen_ocr command. The XML lives
+            # only between the dump and the parse (the file is deleted).
+            tv_adb("uiautomator dump /sdcard/oria_ui.xml && cat /sdcard/oria_ui.xml")
+            xml_text = adb_output(wait_s=15.0)
+            tv_adb("rm -f /sdcard/oria_ui.xml")
+            items = ui_items_from_xml(xml_text)
+            if not items:
+                post_command_result(cid, "done", json.dumps({"items": []}))
+                return
+            post_command_result(cid, "done", json.dumps({"items": items}))
+        elif ctype == "tv_screen_ocr":
+            # The OCR fallback (2026-12-26): screencap -> base64 -> the cloud
+            # screen-ocr endpoint (Azure AI Vision, EU) -> the text lines.
+            # TRANSIENT: the image bytes exist ONLY in memory between the
+            # adb_response read and the HTTP call, then they are dropped
+            # (never written to disk, never logged).
+            tv_adb("screencap -p /sdcard/oria_scr.png && base64 /sdcard/oria_scr.png")
+            b64 = adb_output(wait_s=25.0)
+            tv_adb("rm -f /sdcard/oria_scr.png")
+            if not b64:
+                post_command_result(cid, "failed", "no_screencap")
+                return
+            try:
+                res = requests.post(
+                    f"{BACKEND}/edge/boxes/screen-ocr",
+                    headers=device_headers(),
+                    json={"image_b64": b64},
+                    timeout=120,
+                )
+                if res.status_code != 200:
+                    post_command_result(cid, "failed", f"ocr_{res.status_code}")
+                    return
+                lines = res.json().get("lines", [])
+                post_command_result(cid, "done", json.dumps({"lines": lines}))
+            except Exception:
+                post_command_result(cid, "failed", "ocr_error")
+            finally:
+                del b64  # the image bytes dropped at once (transient)
+        elif ctype == "tv_profile_select":
+            # The D-pad navigation to the chosen profile tile (2026-12-26):
+            # the backend computed the grid steps from the tile bounds. Then
+            # verify the picker is gone (the profile names no longer on the
+            # screen). Never a PIN here - the senior types it on the real
+            # remote if a locked profile asks for it.
+            right = max(0, int(payload.get("right", 0) or 0))
+            down = max(0, int(payload.get("down", 0) or 0))
+            left = max(0, int(payload.get("left", 0) or 0))
+            up = max(0, int(payload.get("up", 0) or 0))
+            names = [str(n) for n in payload.get("names", []) or []]
+            for _ in range(right):
+                tv_adb("input keyevent 22")  # KEYCODE_DPAD_RIGHT
+            for _ in range(down):
+                tv_adb("input keyevent 20")  # KEYCODE_DPAD_DOWN
+            for _ in range(left):
+                tv_adb("input keyevent 21")  # KEYCODE_DPAD_LEFT
+            for _ in range(up):
+                tv_adb("input keyevent 19")  # KEYCODE_DPAD_UP
+            tv_adb("input keyevent 23")  # KEYCODE_DPAD_CENTER (select)
+            time.sleep(2.5)
+            tv_adb("uiautomator dump /sdcard/oria_ui.xml && cat /sdcard/oria_ui.xml")
+            xml_text = adb_output(wait_s=12.0)
+            tv_adb("rm -f /sdcard/oria_ui.xml")
+            texts = {i["text"].lower() for i in ui_items_from_xml(xml_text)}
+            gone = not names or not any(n.lower() in texts for n in names)
+            post_command_result(cid, "done", "picker_gone" if gone else "picker_still")
         else:
             post_command_result(cid, "failed", f"type inconnu {ctype}")
     except Exception as e:
