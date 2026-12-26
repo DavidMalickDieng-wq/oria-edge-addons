@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-VERSION = os.environ.get("ADDON_VERSION", "0.1.23")  # keep in sync with config.yaml
+VERSION = os.environ.get("ADDON_VERSION", "0.1.24")  # keep in sync with config.yaml
 DATA = "/data"
 STATE_FILE = os.path.join(DATA, "enrolled.json")
 KEY_FILE = os.path.join(DATA, "key.pem")
@@ -685,11 +685,9 @@ def execute_command(cmd: dict) -> None:
             post_command_result(cid, "done", "home")
         elif ctype == "tv_launch_app":
             app = str(payload.get("app", ""))
+            pkg = str(payload.get("pkg", ""))
             if not app:
                 raise RuntimeError("app manquant")
-            # launch via HA select_source (the Fire TV integration knows the
-            # installed apps by their friendly names); the ADB monkey/pm path
-            # proved unreliable (the empty pm output on a sleeping TV).
             mp = str(mapping_target("media_player_entity"))
             if not mp:
                 post_command_result(cid, "failed", "no_tv")
@@ -699,18 +697,32 @@ def execute_command(cmd: dict) -> None:
                 sources = st.json().get("attributes", {}).get("source_list", [])
             except Exception:
                 sources = []
-            if not sources:
-                log("tv source_list unavailable (tv off?)")
-                post_command_result(cid, "failed", "tv_off")
-                return
-            hit = next((s for s in sources if s.lower() == app.lower() or app.lower() in s.lower()), None)
-            if not hit:
+            if sources:
+                hit = next((s for s in sources if s.lower() == app.lower() or app.lower() in s.lower()), None)
+                if hit:
+                    ha_service("media_player", "select_source", {"entity_id": mp, "source": hit})
+                    log(f"tv launch: {hit}")
+                    post_command_result(cid, "done", hit)
+                    return
+            # the source_list fallback (2026-12-26, live-verified need): the
+            # Fire TV's source_list is often EMPTY - wake the stick and
+            # monkey-launch the ALLOWLISTED package instead (the backend sends
+            # the pkg; the wake fixes the old "empty pm output on a sleeping
+            # TV" unreliability).
+            if not pkg:
                 log(f"tv app not installed: {app} (sources={sources})")
                 post_command_result(cid, "failed", "app_not_installed")
                 return
-            ha_service("media_player", "select_source", {"entity_id": mp, "source": hit})
-            log(f"tv launch: {hit}")
-            post_command_result(cid, "done", hit)
+            tv_adb("input keyevent 26")  # KEYCODE_POWER to wake the stick/TV
+            time.sleep(1.5)
+            tv_adb(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+            out = adb_output(wait_s=8.0)
+            if "Events injected" in out:
+                log(f"tv launch fallback: {app} ({pkg})")
+                post_command_result(cid, "done", app)
+                return
+            log(f"tv launch fallback failed: {app} ({pkg}) monkey={out[:80]!r}")
+            post_command_result(cid, "failed", "app_not_installed")
         elif ctype == "tv_deep_link":
             url = str(payload.get("url", ""))
             if not url:
